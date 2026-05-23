@@ -98,6 +98,27 @@ sudo ./ssh-agent-relay devuser -o admin -a ~/.ssh/id_ed25519.pub -f SHA256:abc12
 sudo ./ssh-agent-relay bob -s /run/agent.sock
 ```
 
+### SSH Config Examples
+
+After the relay is running, add entries to `~/.ssh/config` to route SSH connections through the relay socket.
+
+**Global default (all hosts):**
+
+```ssh-config
+# Use the relay socket for all SSH connections
+Host *
+    IdentityAgent ~/.ssh/ssh-agent-relay.sock
+```
+
+**GitHub only:**
+
+```ssh-config
+Host github.com
+    HostName github.com
+    User git
+    IdentityAgent ~/.ssh/ssh-agent-relay.sock
+```
+
 ### launchd Integration
 
 Register the relay as a macOS LaunchDaemon:
