@@ -1,15 +1,19 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // verifySocketPath verifies that a socket path is still a valid Unix socket (not a symlink).
-// Call this immediately before connecting to prevent TOCTOU symlink attacks.
+// It checks the path type, not the identity of a connected peer.
 func verifySocketPath(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -24,57 +28,114 @@ func verifySocketPath(path string) error {
 	return nil
 }
 
-// CreateListenSocket creates a Unix socket with proper security checks.
-// It validates the parent directory, removes any stale socket, creates the listener,
-// verifies the created socket, and sets the correct ownership and permissions.
+// CreateListenSocket creates a client-owned socket under a root-controlled directory.
 func CreateListenSocket(socketPath string, clientUID int) (*net.UnixListener, error) {
-	// Option B: validate parent directory before socket creation
-	if err := validateSocketDir(socketPath, clientUID); err != nil {
+	if err := ValidateListenPath(socketPath, 0); err != nil {
 		return nil, fmt.Errorf("validate socket directory: %w", err)
 	}
+	return createListenSocket(socketPath, clientUID, 0, 0600)
+}
 
-	// Remove stale socket
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("remove stale socket: %w", err)
+// CreateGroupListenSocket creates a socket owned by the running user and shared with a group.
+func CreateGroupListenSocket(socketPath string, groupID int) (*net.UnixListener, error) {
+	uid := os.Geteuid()
+	if uid == 0 {
+		return nil, fmt.Errorf("group socket must run as the non-root agent owner")
+	}
+	if err := ValidateListenPath(socketPath, uid); err != nil {
+		return nil, fmt.Errorf("validate socket directory: %w", err)
+	}
+	return createListenSocket(socketPath, uid, groupID, 0660)
+}
+
+// ValidateListenPath checks directories where a relay will create its socket.
+func ValidateListenPath(socketPath string, uid int) error {
+	if !filepath.IsAbs(socketPath) || filepath.Clean(socketPath) != socketPath || socketPath == "/" {
+		return fmt.Errorf("listen socket must be a clean absolute path")
+	}
+	for dir := filepath.Dir(socketPath); ; dir = filepath.Dir(dir) {
+		if err := validateSocketDir(dir, uid); err != nil {
+			return err
+		}
+		if uid != 0 || dir == "/" {
+			return nil
+		}
+	}
+}
+
+func createListenSocket(socketPath string, owner, group int, mode os.FileMode) (*net.UnixListener, error) {
+	// Serialize the stale-socket check and bind across relay starts.
+	fd, err := unix.Open(socketPath+".lock", unix.O_CREAT|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open socket lock: %w", err)
+	}
+	defer unix.Close(fd)
+	var lock unix.Stat_t
+	if err := unix.Fstat(fd, &lock); err != nil {
+		return nil, fmt.Errorf("stat socket lock: %w", err)
+	}
+	if lock.Mode&unix.S_IFMT != unix.S_IFREG || int(lock.Uid) != os.Geteuid() || lock.Mode&0022 != 0 {
+		return nil, fmt.Errorf("invalid socket lock file: %s.lock", socketPath)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("lock socket path: %w", err)
 	}
 
-	// Create listener
-	l, err := net.ListenUnix("unix", &net.UnixAddr{
-		Name: socketPath,
-		Net:  "unix",
-	})
+	if err := removeStaleSocket(socketPath, owner); err != nil {
+		return nil, err
+	}
+	// Keep new sockets private until their final ownership and mode are set.
+	mask := unix.Umask(0077)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	unix.Umask(mask)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
 
-	// Option A: verify the created socket file
-	if err := verifySocket(socketPath, 0); err != nil {
+	if err := verifySocket(socketPath, os.Geteuid()); err != nil {
 		l.Close()
-		os.Remove(socketPath)
 		return nil, fmt.Errorf("verify socket: %w", err)
 	}
-
-	// Set ownership and permissions
-	if err := os.Chown(socketPath, clientUID, 0); err != nil {
+	if err := os.Lchown(socketPath, owner, group); err != nil {
 		l.Close()
-		os.Remove(socketPath)
 		return nil, fmt.Errorf("chown socket: %w", err)
 	}
-
-	if err := os.Chmod(socketPath, 0600); err != nil {
+	if err := os.Chmod(socketPath, mode); err != nil {
 		l.Close()
-		os.Remove(socketPath)
 		return nil, fmt.Errorf("chmod socket: %w", err)
 	}
 
 	return l, nil
 }
 
-// validateSocketDir checks the parent directory of the socket path before creation.
-// Ensures the directory is not a symlink, not world-writable, and owned by root or the expected client.
-func validateSocketDir(socketPath string, expectedOwner int) error {
-	dir := filepath.Dir(socketPath)
+func removeStaleSocket(socketPath string, owner int) error {
+	info, err := os.Lstat(socketPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect existing socket: %w", err)
+	}
+	uid := int(info.Sys().(*syscall.Stat_t).Uid)
+	if info.Mode()&os.ModeSocket == 0 || (uid != owner && uid != os.Geteuid()) {
+		return fmt.Errorf("refusing to replace existing path: %s", socketPath)
+	}
 
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err == nil {
+		conn.Close()
+		return fmt.Errorf("socket is already listening: %s", socketPath)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("check existing socket: %w", err)
+	}
+	if err := os.Remove(socketPath); err != nil {
+		return fmt.Errorf("remove stale socket: %w", err)
+	}
+	return nil
+}
+
+func validateSocketDir(dir string, expectedOwner int) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("stat directory %s: %w", dir, err)
@@ -88,16 +149,13 @@ func validateSocketDir(socketPath string, expectedOwner int) error {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
 
-	// Check world-writable
-	if info.Mode()&0002 != 0 {
-		return fmt.Errorf("directory %s is world-writable", dir)
+	if info.Mode()&0022 != 0 {
+		return fmt.Errorf("directory %s is writable by its group or others", dir)
 	}
 
-	// Check ownership: must be root (0) or the expected client
-	st := info.Sys().(*syscall.Stat_t)
-	dirOwner := int(st.Uid)
-	if dirOwner != 0 && dirOwner != expectedOwner {
-		return fmt.Errorf("directory %s owned by uid=%d, expected root or uid=%d", dir, dirOwner, expectedOwner)
+	dirOwner := int(info.Sys().(*syscall.Stat_t).Uid)
+	if dirOwner != expectedOwner {
+		return fmt.Errorf("directory %s owned by uid=%d, expected uid=%d", dir, dirOwner, expectedOwner)
 	}
 
 	return nil

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"os/user"
@@ -24,6 +26,8 @@ type cliArgs struct {
 	owner             string // -o flag or SSH_PROXY_OWNER env
 	upstreamSocket    string // -s flag or SSH_PROXY_SOCKET env
 	listenSocket      string // -l flag or SSH_PROXY_LISTEN env
+	socketGroup       string // --socket-group enables non-root mode
+	logFile           string // --log-file is opened after privilege setup
 	allowPubkeys      string // -a flag or SSH_PROXY_ALLOW_KEYS env
 	allowFingerprints string // -f flag or SSH_PROXY_ALLOW_FINGERPRINTS env
 	mode              string // "install", "uninstall", "status", or "" (run)
@@ -69,6 +73,18 @@ func parseArgs(args []string) (cliArgs, error) {
 			}
 			i++
 			result.listenSocket = args[i]
+		case "--socket-group":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return result, fmt.Errorf("%s requires a group name", args[i])
+			}
+			i++
+			result.socketGroup = args[i]
+		case "--log-file":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return result, fmt.Errorf("%s requires a path", args[i])
+			}
+			i++
+			result.logFile = args[i]
 		case "-a", "--allow-pubkeys":
 			if i+1 >= len(args) {
 				return result, fmt.Errorf("%s requires a value", args[i])
@@ -110,7 +126,9 @@ Flags:
   -s, --socket             upstream agent socket path (env: SSH_PROXY_SOCKET)
                            auto-detected if not set: 1Password, launchd ssh-agent
   -l, --listen             listen socket path (env: SSH_PROXY_LISTEN)
-                           default: ~CLIENT/.ssh/ssh-agent-relay.sock
+                           required for run and install
+  --socket-group           run as the non-root owner and share the socket with this group
+  --log-file               append logs to this absolute path as the agent owner
   -a, --allow-pubkeys      space-separated public key files (env: SSH_PROXY_ALLOW_KEYS)
   -f, --allow-fingerprints space-separated fingerprints (env: SSH_PROXY_ALLOW_FINGERPRINTS)
   --install                register with launchd
@@ -122,15 +140,13 @@ Environment:
   SSH_PROXY_CLIENT              client user (fallback for positional arg)
   SSH_PROXY_OWNER               owner user (fallback for -o)
   SSH_PROXY_SOCKET              upstream agent socket path (auto-detected if not set)
-  SSH_PROXY_LISTEN              listen socket path (default: ~CLIENT/.ssh/ssh-agent-relay.sock)
+  SSH_PROXY_LISTEN              listen socket path
   SSH_PROXY_ALLOW_KEYS          space-separated public key files
   SSH_PROXY_ALLOW_FINGERPRINTS space-separated fingerprints
 
 Examples:
-  %s hasegaw --install
-  %s --install hasegaw
-  %s -o hasegaw lapis --install
-`, os.Args[0], os.Args[0], os.Args[0], os.Args[0])
+  %s hasegaw -o ssh-agent-hasegaw -s /path/to/agent.sock -l /path/to/relay.sock --socket-group ssh-agent-clients --install
+`, os.Args[0], os.Args[0])
 }
 
 func main() {
@@ -185,7 +201,7 @@ func main() {
 		}
 		switch parsed.mode {
 		case "install":
-			if err := cmdInstall(parsed.client, parsed.owner, parsed.upstreamSocket, parsed.listenSocket, parsed.allowPubkeys, parsed.allowFingerprints); err != nil {
+			if err := cmdInstall(parsed); err != nil {
 				log.Fatalf("install: %v", err)
 			}
 		case "uninstall":
@@ -196,7 +212,7 @@ func main() {
 			cmdStatus(parsed.client, parsed.owner)
 		}
 	case "":
-		if err := run(parsed.client, parsed.owner, parsed.upstreamSocket, parsed.listenSocket, parsed.allowPubkeys, parsed.allowFingerprints); err != nil {
+		if err := run(parsed); err != nil {
 			log.Fatalf("%v", err)
 		}
 	default:
@@ -204,38 +220,93 @@ func main() {
 	}
 }
 
-func cmdInstall(client, owner, upstreamSocket, listenSocket, allowPubkeys, allowFingerprints string) error {
-	cfg, err := config.Load(client, owner, upstreamSocket, listenSocket)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+func loadRelayConfig(args cliArgs) (*config.Config, *user.Group, error) {
+	if args.listenSocket == "" {
+		return nil, nil, fmt.Errorf("specify the real listen socket with -l")
 	}
+	if args.logFile != "" && !filepath.IsAbs(args.logFile) {
+		return nil, nil, fmt.Errorf("--log-file requires an absolute path")
+	}
+	cfg, err := config.Load(args.client, args.owner, args.upstreamSocket, args.listenSocket)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load config: %w", err)
+	}
+	upstreamPath, err := filepath.Abs(cfg.UpstreamSocket)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve upstream path: %w", err)
+	}
+	if upstreamPath == cfg.SocketPath {
+		return nil, nil, fmt.Errorf("listen and upstream sockets must differ")
+	}
+	if args.socketGroup == "" {
+		return cfg, nil, relay.ValidateListenPath(cfg.SocketPath, 0)
+	}
+	if cfg.OwnerID == 0 {
+		return nil, nil, fmt.Errorf("--socket-group requires a non-root agent owner")
+	}
+	group, err := user.LookupGroup(args.socketGroup)
+	if err != nil {
+		return nil, nil, fmt.Errorf("lookup socket group: %w", err)
+	}
+	return cfg, group, relay.ValidateListenPath(cfg.SocketPath, cfg.OwnerID)
+}
 
+func cmdInstall(args cliArgs) error {
+	cfg, group, err := loadRelayConfig(args)
+	if err != nil {
+		return err
+	}
+	if cfg.OwnerID == 0 {
+		return fmt.Errorf("launchd installation requires a non-root agent owner")
+	}
 	binPath, err := os.Executable()
 	if err != nil {
-		binPath = os.Args[0]
+		return fmt.Errorf("find relay executable: %w", err)
 	}
-
-	logDir := computeLogDir(runtime.GOOS, cfg.OwnerHome, binPath)
-
+	logFile := args.logFile
+	if logFile == "" {
+		label := launchd.Label(args.client, args.owner)
+		logFile = filepath.Join(cfg.OwnerHome, "Library", "Logs", "ssh-agent-relay", label+".log")
+	}
 	opts := launchd.Options{
-		Client:            client,
-		Owner:             owner,
+		Client:            args.client,
+		Owner:             args.owner,
 		Socket:            cfg.UpstreamSocket,
 		Listen:            cfg.SocketPath,
-		AllowPubkeys:      allowPubkeys,
-		AllowFingerprints: allowFingerprints,
+		AllowPubkeys:      args.allowPubkeys,
+		AllowFingerprints: args.allowFingerprints,
 		BinaryPath:        binPath,
-		ClientHome:        cfg.ClientHome,
-		OwnerID:           cfg.OwnerID,
-		LogDir:            logDir,
+		LogFile:           logFile,
+	}
+	if group != nil {
+		owner, err := user.LookupId(strconv.Itoa(cfg.OwnerID))
+		if err != nil {
+			return fmt.Errorf("lookup agent owner for launchd: %w", err)
+		}
+		opts.UserName = owner.Username
+		opts.SocketGroup = group.Name
+	} else if err := validateRootExecutable(binPath); err != nil {
+		return err
 	}
 
 	if err := launchd.Install(opts); err != nil {
 		return err
 	}
+	log.Printf("installed: %s", launchd.Label(opts.Client, opts.Owner))
+	return nil
+}
 
-	label := launchd.Label(opts.Client, opts.Owner)
-	log.Printf("installed: %s", label)
+func validateRootExecutable(path string) error {
+	if err := relay.ValidateListenPath(path, 0); err != nil {
+		return fmt.Errorf("root launchd job requires a root-controlled executable path: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect relay executable: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+		return fmt.Errorf("root launchd job requires a root-owned executable that other users cannot modify")
+	}
 	return nil
 }
 
@@ -271,60 +342,83 @@ func cmdStatus(client, owner string) {
 	}
 }
 
-func run(client, owner, upstreamSocket, listenSocket, allowPubkeys, allowFingerprints string) error {
-	cfg, err := config.Load(client, owner, upstreamSocket, listenSocket)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-
-	log.Printf("client=%d (%s), owner=%d (%s)",
-		cfg.ClientID, cfg.ClientHome,
-		cfg.OwnerID, cfg.OwnerHome,
-	)
-	log.Printf("listen socket : %s", cfg.SocketPath)
-	log.Printf("upstream socket: %s", cfg.UpstreamSocket)
-
-	allowed := relay.NewAllowedKeys()
-	if allowPubkeys != "" {
-		if err := allowed.LoadKeys(allowPubkeys); err != nil {
-			return fmt.Errorf("load allowed keys: %w", err)
-		}
-	}
-	if allowFingerprints != "" {
-		allowed.LoadFingerprints(allowFingerprints)
-	}
-
-	filtering := !allowed.IsEmpty()
-	if filtering {
-		log.Printf("key filtering enabled: %d pubkeys, %d fingerprints",
-			allowed.AllowedPubkeys(), allowed.AllowedFingerprints())
-	} else {
-		log.Printf("key filtering disabled (byte relay mode)")
-	}
-
-	l, err := relay.CreateListenSocket(cfg.SocketPath, cfg.ClientID)
+func run(args cliArgs) error {
+	cfg, group, err := loadRelayConfig(args)
 	if err != nil {
 		return err
 	}
 
-	if err := dropPrivileges(cfg.OwnerID); err != nil {
-		l.Close()
-		return fmt.Errorf("drop privileges: %w", err)
+	allowed := relay.NewAllowedKeys()
+	if args.allowPubkeys != "" {
+		if err := allowed.LoadKeys(args.allowPubkeys); err != nil {
+			return fmt.Errorf("load allowed keys: %w", err)
+		}
+	}
+	allowed.LoadFingerprints(args.allowFingerprints)
+	filtering := !allowed.IsEmpty()
+	if !filtering && (args.allowPubkeys != "" || args.allowFingerprints != "") {
+		return fmt.Errorf("key filtering requested without any keys or fingerprints")
 	}
 
-	log.Printf("privileges dropped, starting accept loop")
+	var l *net.UnixListener
+	if group != nil {
+		if os.Geteuid() != cfg.OwnerID {
+			return fmt.Errorf("--socket-group requires running as the agent owner (uid %d)", cfg.OwnerID)
+		}
+		groupID, parseErr := strconv.Atoi(group.Gid)
+		if parseErr != nil {
+			return fmt.Errorf("parse socket group ID: %w", parseErr)
+		}
+		l, err = relay.CreateGroupListenSocket(cfg.SocketPath, groupID)
+	} else {
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("client-owned socket requires root at startup; use --socket-group to run as the agent owner")
+		}
+		l, err = relay.CreateListenSocket(cfg.SocketPath, cfg.ClientID)
+	}
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+
+	if group == nil {
+		if err := dropPrivileges(cfg.OwnerID); err != nil {
+			return fmt.Errorf("drop privileges: %w", err)
+		}
+	}
+	if args.logFile != "" {
+		f, err := openLog(args.logFile)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			log.SetOutput(os.Stdout)
+			f.Close()
+		}()
+		log.SetOutput(f)
+	}
+	log.Printf("client uid=%d, owner uid=%d, listen=%s, upstream=%s, filtering=%t",
+		cfg.ClientID, cfg.OwnerID, cfg.SocketPath, cfg.UpstreamSocket, filtering)
 
 	sigCh := make(chan os.Signal, 1)
+	done := make(chan struct{})
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
+	defer signal.Stop(sigCh)
+	defer close(done)
 	go func() {
-		sig := <-sigCh
-		log.Printf("signal %s received, shutting down", sig)
-		l.Close()
+		select {
+		case sig := <-sigCh:
+			log.Printf("signal %s received, shutting down", sig)
+			l.Close()
+		case <-done:
+		}
 	}()
 
 	for {
 		conn, err := l.AcceptUnix()
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("accept: %w", err)
 		}
@@ -350,14 +444,27 @@ func defaultOwner() string {
 	return u.Username
 }
 
-// computeLogDir returns the log directory for launchd output.
-// Darwin:  ~/Library/Logs/ssh-agent-relay/  (using owner user's home)
-// Other:   <binary_dir>/logs/
-func computeLogDir(goos, home, binPath string) string {
-	if goos == "darwin" {
-		return filepath.Join(home, "Library", "Logs", "ssh-agent-relay")
+func openLog(path string) (*os.File, error) {
+	if os.Geteuid() == 0 {
+		return nil, fmt.Errorf("relay log must be opened as the non-root agent owner")
 	}
-	return filepath.Join(filepath.Dir(binPath), "logs")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, fmt.Errorf("create relay log directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open relay log: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("inspect relay log: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&0077 != 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		f.Close()
+		return nil, fmt.Errorf("relay log must be a private regular file owned by the agent owner")
+	}
+	return f, nil
 }
 
 // dropPrivileges drops root privileges to the given UID and its primary GID.

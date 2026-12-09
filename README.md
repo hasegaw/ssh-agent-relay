@@ -13,8 +13,8 @@ SSH Agent Relay lets you expose an SSH agent (e.g. 1Password SSH Agent, `ssh-age
 └───────┬──────────┘
         │  ~/.ssh/ssh-agent-relay.sock
 ┌───────▼──────────┐
-│  Relay Proxy     │  ← root bootstrap, then drops privileges
-│  (root → owner)  │
+│  Relay Proxy     │
+│  (agent owner)   │
 └───────┬──────────┘
         │  upstream agent socket
 ┌───────▼──────────┐
@@ -33,11 +33,11 @@ SSH Agent Relay lets you expose an SSH agent (e.g. 1Password SSH Agent, `ssh-age
 
 ## Features
 
-- **Privilege separation** — root only creates the listen socket; the relay worker runs as the agent owner
+- **Privilege separation** — run as the agent owner with a group-shared socket, or use a root bootstrap for a client-owned socket
 - **Key filtering** — restrict which keys are exposed via pubkey files or SHA256 fingerprints
 - **Byte relay mode** — transparent bidirectional relay when no filter is configured
-- **Socket security** — validates socket paths, checks for symlinks, verifies ownership and permissions (`0600`)
-- **Agent probing** — confirms the upstream socket is a real SSH agent before relaying
+- **Socket access** — use a group-shared `0660` socket or a client-owned `0600` socket
+- **Agent probing** — checks for an SSH agent response before relaying
 - **launchd integration** — install as a persistent daemon with `--install` / `--uninstall` / `--status`
 - **Auto-detection** — automatically finds upstream sockets (1Password, system `ssh-agent`, `$SSH_AUTH_SOCK`)
 - **Debug logging** — set `DEBUG_RELAY=1` to log protocol messages
@@ -54,48 +54,43 @@ Requires Go 1.26+.
 
 ## Usage
 
-### Basic run
-
-```bash
-sudo ./ssh-agent-relay <client_user> -o <owner_user>
-```
-
 | Parameter | Description |
 |-----------|-------------|
 | `<client_user>` | The user who will connect to the relay (positional arg or `SSH_PROXY_CLIENT`) |
 | `-o <owner>` | The user who owns the SSH agent (or `SSH_PROXY_OWNER`) |
 | `-s <socket>` | Upstream agent socket path (auto-detected if omitted; or `SSH_PROXY_SOCKET`) |
-| `-l <socket>` | Listen socket path (default: `~<client>/.ssh/ssh-agent-relay.sock`; or `SSH_PROXY_LISTEN`) |
+| `-l <socket>` | Absolute path to the real listen socket (required, or `SSH_PROXY_LISTEN`) |
+| `--socket-group <group>` | Run as the non-root agent owner and share the socket with this group |
+| `--log-file <path>` | Append logs to a private file opened by the agent owner |
 | `-a <files>` | Space-separated paths to `.pub` files for key filtering (`SSH_PROXY_ALLOW_KEYS`) |
 | `-f <fps>` | Space-separated SHA256 fingerprints for key filtering (`SSH_PROXY_ALLOW_FINGERPRINTS`) |
 | `-h, --help` | Show usage help |
 
-After starting, set `SSH_AUTH_SOCK` on the client side:
+### Run as the agent owner
+
+Use a dedicated group for the users allowed to connect. Create a listen directory owned by the agent owner, with the dedicated group and mode `0710`. Give that group permission to traverse the directories above it. Keep the upstream socket and private keys in a separate directory accessible only to the agent owner.
+
+For example, run the following as `ssh-agent-hasegaw` after starting its upstream agent. In this example `/Library/SSHAgentRelay/hasegaw` is the dedicated listen directory and `ssh-agent-clients` includes `hasegaw`.
 
 ```bash
-export SSH_AUTH_SOCK=~/.ssh/ssh-agent-relay.sock
+./ssh-agent-relay hasegaw -o ssh-agent-hasegaw \
+  -s /Users/ssh-agent-hasegaw/.ssh/agent.sock \
+  -l /Library/SSHAgentRelay/hasegaw/relay.sock \
+  --socket-group ssh-agent-clients
 ```
 
-The default listen socket path is `~<client>/.ssh/ssh-agent-relay.sock`.
-
-### Examples
-
-**Expose 1Password SSH agent to user `lapis`:**
+Users with access to the relay socket can request signatures. Use `-a` or `-f` to limit which keys they can use. To use the SSH configuration examples below, run this as the client user:
 
 ```bash
-sudo ./ssh-agent-relay lapis
+ln -s /Library/SSHAgentRelay/hasegaw/relay.sock ~/.ssh/ssh-agent-relay.sock
 ```
 
-**Restrict to specific keys:**
+### Run with a client-owned socket
+
+Start the relay with root privileges and omit `--socket-group`. Set `-l` to a real socket path under an existing directory hierarchy controlled by root, such as `/Library/SSHAgentRelay/lapis.sock`. The directory hierarchy must contain no symlinks and must be writable only by root. The relay creates the socket for the client with mode `0600`, then drops to the agent owner's UID. The client can create a symlink in their home directory.
 
 ```bash
-sudo ./ssh-agent-relay devuser -o admin -a ~/.ssh/id_ed25519.pub -f SHA256:abc123...
-```
-
-**Custom upstream socket:**
-
-```bash
-sudo ./ssh-agent-relay bob -s /run/agent.sock
+sudo ./ssh-agent-relay lapis -o hasegaw -l /Library/SSHAgentRelay/lapis.sock
 ```
 
 ### SSH Config Examples
@@ -121,17 +116,20 @@ Host github.com
 
 ### launchd Integration
 
-Register the relay as a macOS LaunchDaemon:
+Register the relay as a macOS system LaunchDaemon. With `--socket-group`, the job starts as the agent owner and runs without a user login. Register and initialize the upstream agent separately.
 
 ```bash
-sudo ./ssh-agent-relay <client_user> --install -o <owner_user>
-./ssh-agent-relay <client_user> --status -o <owner_user>
-sudo ./ssh-agent-relay <client_user> --uninstall -o <owner_user>
+sudo /path/to/ssh-agent-relay hasegaw -o ssh-agent-hasegaw \
+  -s /Users/ssh-agent-hasegaw/.ssh/agent.sock \
+  -l /Library/SSHAgentRelay/hasegaw/relay.sock \
+  --socket-group ssh-agent-clients --install
+/path/to/ssh-agent-relay hasegaw -o ssh-agent-hasegaw --status
+sudo /path/to/ssh-agent-relay hasegaw -o ssh-agent-hasegaw --uninstall
 ```
 
-The plist is written to `/Library/LaunchDaemons/jp.wyrm.hasegaw.ssh-agent-relay.<client>-<owner>.plist`.
+The plist is written to `/Library/LaunchDaemons/jp.wyrm.hasegaw.ssh-agent-relay.<client>-<owner>.plist`. When using a client-owned socket, install the binary at a root-controlled path before registering the job.
 
-Logs are written to `~/Library/Logs/ssh-agent-relay/` under the owner's home directory.
+The relay opens its log as the agent owner. The default for a LaunchDaemon is `~/Library/Logs/ssh-agent-relay/<job-label>.log` under the agent owner's home. Use `--log-file` to choose another absolute path.
 
 ## Environment Variables
 
@@ -140,7 +138,7 @@ Logs are written to `~/Library/Logs/ssh-agent-relay/` under the owner's home dir
 | `SSH_PROXY_CLIENT` | Client user name or UID (fallback for positional arg) |
 | `SSH_PROXY_OWNER` | Owner user name or UID (fallback for `-o`) |
 | `SSH_PROXY_SOCKET` | Upstream agent socket path |
-| `SSH_PROXY_LISTEN` | Listen socket path (default: `~<client>/.ssh/ssh-agent-relay.sock`) |
+| `SSH_PROXY_LISTEN` | Absolute path to the real listen socket |
 | `SSH_PROXY_ALLOW_KEYS` | Space-separated pubkey file paths |
 | `SSH_PROXY_ALLOW_FINGERPRINTS` | Space-separated SHA256 fingerprints |
 | `DEBUG_RELAY` | Set to `1` to log raw byte-relay messages |
@@ -158,11 +156,9 @@ Without any filter, the relay operates in transparent byte-relay mode.
 
 ## Security
 
-- **Socket permissions**: listen socket is `0600` owned by the client user
-- **Privilege drop**: relay worker runs as the agent owner, not root
-- **Symlink protection**: socket paths are verified before and after connection to prevent TOCTOU attacks
-- **Directory validation**: parent directory must not be world-writable or a symlink
-- **Agent probing**: upstream socket is verified to be a real SSH agent before relaying
+- The real listen socket lives in an owner-controlled directory. Client home directories can contain a symlink to it.
+- Startup refuses to replace a regular file, symlink, or live socket. A stale socket owned by the relay or client can be removed.
+- The upstream directory should be controlled by the agent owner. The relay checks the upstream socket type and probes the agent protocol.
 
 ## Project Structure
 

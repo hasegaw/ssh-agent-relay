@@ -2,10 +2,10 @@ package launchd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -24,9 +24,9 @@ type Options struct {
 	AllowPubkeys      string // space-separated public key files
 	AllowFingerprints string // space-separated fingerprints
 	BinaryPath        string
-	ClientHome        string
-	OwnerID           int
-	LogDir            string
+	UserName          string // launchd service account for non-root mode
+	SocketGroup       string // primary group for non-root mode
+	LogFile           string // opened by the relay after privilege setup
 }
 
 // Label returns the unique launchd job label.
@@ -43,9 +43,6 @@ func PlistPath(client, owner string) string {
 // GeneratePlist creates the XML content for the launchd job.
 func GeneratePlist(opts Options) string {
 	label := Label(opts.Client, opts.Owner)
-
-	stdoutLog := filepath.Join(opts.LogDir, label+".stdout.log")
-	stderrLog := filepath.Join(opts.LogDir, label+".stderr.log")
 
 	// Build ProgramArguments array
 	var args strings.Builder
@@ -71,6 +68,20 @@ func GeneratePlist(opts Options) string {
 		args.WriteString(xmlEscape(opts.AllowFingerprints))
 		args.WriteString("</string>")
 	}
+	if opts.SocketGroup != "" {
+		fmt.Fprintf(&args, "\n\t\t<string>--socket-group</string>\n\t\t<string>%s</string>", xmlEscape(opts.SocketGroup))
+	}
+	if opts.LogFile != "" {
+		fmt.Fprintf(&args, "\n\t\t<string>--log-file</string>\n\t\t<string>%s</string>", xmlEscape(opts.LogFile))
+	}
+
+	var credentials string
+	if opts.UserName != "" {
+		credentials = fmt.Sprintf("\t<key>UserName</key>\n\t<string>%s</string>\n\n", xmlEscape(opts.UserName))
+	}
+	if opts.SocketGroup != "" {
+		credentials += fmt.Sprintf("\t<key>GroupName</key>\n\t<string>%s</string>\n\n", xmlEscape(opts.SocketGroup))
+	}
 
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -79,7 +90,7 @@ func GeneratePlist(opts Options) string {
 \t<key>Label</key>
 \t<string>%s</string>
 
-\t<key>ProgramArguments</key>
+%s\t<key>ProgramArguments</key>
 \t<array>
 \t%s
 \t</array>
@@ -89,15 +100,9 @@ func GeneratePlist(opts Options) string {
 
 \t<key>KeepAlive</key>
 \t<true/>
-
-\t<key>StandardOutPath</key>
-\t<string>%s</string>
-
-\t<key>StandardErrorPath</key>
-\t<string>%s</string>
 </dict>
 </plist>
-`, xmlEscape(label), args.String(), xmlEscape(stdoutLog), xmlEscape(stderrLog))
+`, xmlEscape(label), credentials, args.String())
 
 	return strings.ReplaceAll(plist, `\t`, "\t")
 }
@@ -139,26 +144,18 @@ func Install(opts Options) error {
 		}
 	}
 
-	if err := os.MkdirAll(opts.LogDir, 0700); err != nil {
-		return fmt.Errorf("create log dir: %w", err)
-	}
-	if err := os.Chown(opts.LogDir, opts.OwnerID, 0); err != nil {
-		return fmt.Errorf("chown log dir: %w", err)
-	}
-
 	plistPath := PlistPath(opts.Client, opts.Owner)
-	xml := GeneratePlist(opts)
-
-	if err := os.WriteFile(plistPath, []byte(xml), 0644); err != nil {
-		return fmt.Errorf("write plist: %w", err)
+	file, err := os.OpenFile(plistPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return fmt.Errorf("create plist: %w", err)
 	}
-
-	cmd := exec.Command("launchctl", "load", plistPath)
+	_, writeErr := file.WriteString(GeneratePlist(opts))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return errors.Join(fmt.Errorf("write plist: %w", err), os.Remove(plistPath))
+	}
+	cmd := exec.Command("launchctl", "bootstrap", "system", plistPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "Already") {
-			os.Remove(plistPath)
-			return fmt.Errorf("launchctl load: %w (output: %s)", err, string(out))
-		}
+		return errors.Join(fmt.Errorf("launchctl bootstrap: %w (output: %s)", err, out), os.Remove(plistPath))
 	}
 
 	return nil
@@ -179,15 +176,13 @@ func Uninstall(client, owner string) error {
 		return fmt.Errorf("not installed: %s does not exist", plistPath)
 	}
 
-	cmd := exec.Command("launchctl", "bootout", fmt.Sprintf("domain/autocg/%s", label))
+	target := "system/" + label
+	cmd := exec.Command("launchctl", "bootout", target)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		cmd2 := exec.Command("launchctl", "unload", plistPath)
-		if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
-			if !strings.Contains(string(out2), "No such") &&
-				!strings.Contains(string(out), "Operation not permitted") {
-				return fmt.Errorf("launchctl unload: %w (bootout: %s, unload: %s)",
-					err2, string(out), string(out2))
-			}
+		// A plist can exist even if its service is no longer loaded.
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			return fmt.Errorf("launchctl bootout: %w (output: %s)", err, out)
 		}
 	}
 

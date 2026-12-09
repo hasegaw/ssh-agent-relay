@@ -13,9 +13,7 @@ func TestGeneratePlistContainsSocketPaths(t *testing.T) {
 		Socket:     "/Users/bob/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
 		Listen:     "/Users/alice/.ssh/ssh-agent-relay.sock",
 		BinaryPath: "/usr/local/bin/ssh-agent-relay",
-		ClientHome: "/Users/alice",
-		OwnerID:    501,
-		LogDir:     "/Users/bob/Library/Logs/ssh-agent-relay",
+		LogFile:    "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 	}
 
 	plist := GeneratePlist(opts)
@@ -44,8 +42,11 @@ func TestGeneratePlistContainsSocketPaths(t *testing.T) {
 	}
 
 	// Verify log paths are present
-	if !strings.Contains(plist, "stdout.log") || !strings.Contains(plist, "stderr.log") {
-		t.Error("plist missing log paths")
+	if !strings.Contains(plist, "<string>--log-file</string>") || !strings.Contains(plist, opts.LogFile) {
+		t.Error("plist missing relay log argument")
+	}
+	if strings.Contains(plist, "StandardOutPath") || strings.Contains(plist, "StandardErrorPath") {
+		t.Error("launchd must not open the relay log")
 	}
 }
 
@@ -56,9 +57,7 @@ func TestGeneratePlistProgramArgumentsOrder(t *testing.T) {
 		Socket:     "/path/to/upstream.sock",
 		Listen:     "/path/to/listen.sock",
 		BinaryPath: "/usr/bin/ssh-agent-relay",
-		ClientHome: "/Users/alice",
-		OwnerID:    501,
-		LogDir:     "/Users/bob/Library/Logs/ssh-agent-relay",
+		LogFile:    "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 	}
 
 	plist := GeneratePlist(opts)
@@ -112,9 +111,7 @@ func TestGeneratePlistXMLEscape(t *testing.T) {
 		Socket:     "/path/to/<evil>.sock",
 		Listen:     "/path/to/\"listen\".sock",
 		BinaryPath: "/usr/bin/ssh-agent-relay",
-		ClientHome: "/Users/alice",
-		OwnerID:    501,
-		LogDir:     "/Users/bob/Library/Logs/ssh-agent-relay",
+		LogFile:    "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 	}
 
 	plist := GeneratePlist(opts)
@@ -149,9 +146,7 @@ func TestGeneratePlistIsValidXML(t *testing.T) {
 		Socket:     "/path/to/upstream.sock",
 		Listen:     "/path/to/listen.sock",
 		BinaryPath: "/usr/bin/ssh-agent-relay",
-		ClientHome: "/Users/alice",
-		OwnerID:    501,
-		LogDir:     "/Users/bob/Library/Logs/ssh-agent-relay",
+		LogFile:    "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 	}
 
 	plist := GeneratePlist(opts)
@@ -191,9 +186,7 @@ func TestGeneratePlistWithXSSInjection(t *testing.T) {
 				Socket:     "/path/to/upstream.sock",
 				Listen:     "/path/to/listen.sock",
 				BinaryPath: "/usr/bin/ssh-agent-relay",
-				ClientHome: "/Users/alice",
-				OwnerID:    501,
-				LogDir:     "/Users/bob/Library/Logs/ssh-agent-relay",
+				LogFile:    "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 			}
 
 			plist := GeneratePlist(opts)
@@ -233,9 +226,7 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			AllowPubkeys:      "~/.ssh/id_ed25519.pub ~/.ssh/work.pub",
 			AllowFingerprints: "",
 			BinaryPath:        "/usr/bin/ssh-agent-relay",
-			ClientHome:        "/Users/alice",
-			OwnerID:           501,
-			LogDir:            "/Users/bob/Library/Logs/ssh-agent-relay",
+			LogFile:           "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 		}
 
 		plist := GeneratePlist(opts)
@@ -275,9 +266,7 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			AllowPubkeys:      "",
 			AllowFingerprints: "SHA256:aaa SHA256:bbb",
 			BinaryPath:        "/usr/bin/ssh-agent-relay",
-			ClientHome:        "/Users/alice",
-			OwnerID:           501,
-			LogDir:            "/Users/bob/Library/Logs/ssh-agent-relay",
+			LogFile:           "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 		}
 
 		plist := GeneratePlist(opts)
@@ -317,9 +306,7 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			AllowPubkeys:      "~/.ssh/id_ed25519.pub",
 			AllowFingerprints: "SHA256:temp",
 			BinaryPath:        "/usr/bin/ssh-agent-relay",
-			ClientHome:        "/Users/alice",
-			OwnerID:           501,
-			LogDir:            "/Users/bob/Library/Logs/ssh-agent-relay",
+			LogFile:           "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 		}
 
 		plist := GeneratePlist(opts)
@@ -361,9 +348,7 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			AllowPubkeys:      "~/.ssh/id.pub <script>alert(1)</script>",
 			AllowFingerprints: "",
 			BinaryPath:        "/usr/bin/ssh-agent-relay",
-			ClientHome:        "/Users/alice",
-			OwnerID:           501,
-			LogDir:            "/Users/bob/Library/Logs/ssh-agent-relay",
+			LogFile:           "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 		}
 
 		plist := GeneratePlist(opts)
@@ -398,9 +383,7 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			AllowPubkeys:      "",
 			AllowFingerprints: "SHA256:aaa&inject<script>",
 			BinaryPath:        "/usr/bin/ssh-agent-relay",
-			ClientHome:        "/Users/alice",
-			OwnerID:           501,
-			LogDir:            "/Users/bob/Library/Logs/ssh-agent-relay",
+			LogFile:           "/Users/bob/Library/Logs/ssh-agent-relay/relay.log",
 		}
 
 		plist := GeneratePlist(opts)
@@ -422,4 +405,28 @@ func TestGeneratePlistWithAllowFlags(t *testing.T) {
 			t.Error("plist contains unescaped injection in allow-fingerprint")
 		}
 	})
+}
+
+func TestGeneratePlistWithServiceAccount(t *testing.T) {
+	opts := Options{
+		Client:      "hasegaw",
+		Owner:       "502",
+		UserName:    "ssh-agent-hasegaw",
+		SocketGroup: "ssh-agent-clients",
+		Socket:      "/Users/ssh-agent-hasegaw/private/agent.sock",
+		Listen:      "/Users/ssh-agent-hasegaw/relay/agent.sock",
+		BinaryPath:  "/usr/local/bin/ssh-agent-relay",
+		LogFile:     "/Users/ssh-agent-hasegaw/logs/relay.log",
+	}
+	plist := GeneratePlist(opts)
+	for _, want := range []string{
+		"<key>UserName</key>\n\t<string>ssh-agent-hasegaw</string>",
+		"<key>GroupName</key>\n\t<string>ssh-agent-clients</string>",
+		"<string>--socket-group</string>\n\t\t<string>ssh-agent-clients</string>",
+		"<key>KeepAlive</key>\n\t<true/>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("missing %q in plist", want)
+		}
+	}
 }
