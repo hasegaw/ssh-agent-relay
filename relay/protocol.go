@@ -44,6 +44,7 @@ func minInt(a, b int) int {
 // based on the allowed keys configuration.
 func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedKeys) {
 	defer clientConn.Close()
+	logSignRequest := signRequestLog(clientConn)
 
 	agentConn, err := net.Dial("unix", upstreamAddr)
 	if err != nil {
@@ -131,6 +132,7 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 			}
 
 		case SSH_AGENTC_SIGN_REQUEST:
+			logSignRequest()
 			// Parse the key from the sign request and check if allowed
 			keyBlob, err := extractKeyBlob(msgData)
 			if err != nil {

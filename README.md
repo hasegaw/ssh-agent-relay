@@ -154,6 +154,12 @@ When `-a` or `-f` flags are provided, the relay inspects SSH agent protocol mess
 
 Without any filter, the relay operates in transparent byte-relay mode.
 
+## Signing request logs
+
+In both relay modes, each signing request records the socket peer PID and its ancestor chain at connection time. On macOS, each process entry includes the PID, parent PID, effective UID, and short process name. These entries omit command arguments, environment variables, and signing payloads. A failed lookup leaves any available process information in the log and does not affect relay behavior.
+
+The ancestry describes the process that connected to the socket. It is diagnostic information because a process can pass a connected descriptor to another process or change its name. Platforms without an inspection adapter report that the process information is unavailable.
+
 ## Security
 
 - The real listen socket lives in an owner-controlled directory. Client home directories can contain a symlink to it.

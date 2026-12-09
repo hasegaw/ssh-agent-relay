@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"io"
 	"log"
 	"net"
 	"os"
@@ -19,16 +20,9 @@ func logMessage(direction string, n int, data []byte) {
 	log.Printf("%s: %d bytes (msgLen=%d) %q", direction, n, msgLen, data[:min(n, 128)])
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 const bufSize = 32 * 1024
 
-func copyWithLog(dst net.Conn, src net.Conn, direction string) (int64, error) {
+func copyWithLog(dst io.Writer, src io.Reader, direction string) (int64, error) {
 	buf := make([]byte, bufSize)
 	var total int64
 	for {
@@ -51,6 +45,12 @@ func copyWithLog(dst net.Conn, src net.Conn, direction string) (int64, error) {
 // and performs bidirectional byte relay using io.Copy.
 func Relay(clientConn net.Conn, upstreamAddr string) {
 	defer clientConn.Close()
+	logSignRequest := signRequestLog(clientConn)
+	observer := &frameObserver{onFrame: func(message []byte) {
+		if len(message) > 0 && message[0] == SSH_AGENTC_SIGN_REQUEST {
+			logSignRequest()
+		}
+	}}
 
 	agentConn, err := net.Dial("unix", upstreamAddr)
 	if err != nil {
@@ -75,7 +75,7 @@ func Relay(clientConn net.Conn, upstreamAddr string) {
 
 	log.Printf("relay started: client <-> agent")
 	go func() {
-		n, err := copyWithLog(agentConn, clientConn, "C->A")
+		n, err := copyWithLog(agentConn, io.TeeReader(clientConn, observer), "C->A")
 		if err != nil {
 			log.Printf("client->agent: %v (transferred %d bytes)", err, n)
 		}
