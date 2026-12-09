@@ -27,6 +27,7 @@ type cliArgs struct {
 	upstreamSocket    string // -s flag or SSH_PROXY_SOCKET env
 	listenSocket      string // -l flag or SSH_PROXY_LISTEN env
 	socketGroup       string // --socket-group enables non-root mode
+	signHook          string // --sign-hook is invoked as the agent owner
 	logFile           string // --log-file is opened after privilege setup
 	allowPubkeys      string // -a flag or SSH_PROXY_ALLOW_KEYS env
 	allowFingerprints string // -f flag or SSH_PROXY_ALLOW_FINGERPRINTS env
@@ -79,6 +80,12 @@ func parseArgs(args []string) (cliArgs, error) {
 			}
 			i++
 			result.socketGroup = args[i]
+		case "--sign-hook":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return result, fmt.Errorf("%s requires a script path", args[i])
+			}
+			i++
+			result.signHook = args[i]
 		case "--log-file":
 			if i+1 >= len(args) || args[i+1] == "" {
 				return result, fmt.Errorf("%s requires a path", args[i])
@@ -129,6 +136,7 @@ Flags:
                            required for run and install
   --socket-group           run as the non-root owner and share the socket with this group
   --log-file               append logs to this absolute path as the agent owner
+  --sign-hook              notify this absolute shell script path of signing waits and results
   -a, --allow-pubkeys      space-separated public key files (env: SSH_PROXY_ALLOW_KEYS)
   -f, --allow-fingerprints space-separated fingerprints (env: SSH_PROXY_ALLOW_FINGERPRINTS)
   --install                register with launchd
@@ -227,9 +235,15 @@ func loadRelayConfig(args cliArgs) (*config.Config, *user.Group, error) {
 	if args.logFile != "" && !filepath.IsAbs(args.logFile) {
 		return nil, nil, fmt.Errorf("--log-file requires an absolute path")
 	}
+	if args.signHook != "" && !filepath.IsAbs(args.signHook) {
+		return nil, nil, fmt.Errorf("--sign-hook requires an absolute script path")
+	}
 	cfg, err := config.Load(args.client, args.owner, args.upstreamSocket, args.listenSocket)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load config: %w", err)
+	}
+	if args.signHook != "" && cfg.OwnerID == 0 {
+		return nil, nil, fmt.Errorf("--sign-hook requires a non-root agent owner")
 	}
 	upstreamPath, err := filepath.Abs(cfg.UpstreamSocket)
 	if err != nil {
@@ -277,6 +291,7 @@ func cmdInstall(args cliArgs) error {
 		AllowFingerprints: args.allowFingerprints,
 		BinaryPath:        binPath,
 		LogFile:           logFile,
+		SignHook:          args.signHook,
 	}
 	if group != nil {
 		owner, err := user.LookupId(strconv.Itoa(cfg.OwnerID))
@@ -397,6 +412,15 @@ func run(args cliArgs) error {
 		}()
 		log.SetOutput(f)
 	}
+	var hook *relay.SignHook
+	if args.signHook != "" {
+		runningHook, stop, err := relay.StartSignHook(args.signHook, cfg.OwnerHome)
+		if err != nil {
+			return err
+		}
+		hook = runningHook
+		defer stop()
+	}
 	log.Printf("client uid=%d, owner uid=%d, listen=%s, upstream=%s, filtering=%t",
 		cfg.ClientID, cfg.OwnerID, cfg.SocketPath, cfg.UpstreamSocket, filtering)
 
@@ -423,11 +447,7 @@ func run(args cliArgs) error {
 			return fmt.Errorf("accept: %w", err)
 		}
 
-		if filtering {
-			go relay.RelayWithFilter(conn, cfg.UpstreamSocket, allowed)
-		} else {
-			go relay.Relay(conn, cfg.UpstreamSocket)
-		}
+		go relay.RelayWithHook(conn, cfg.UpstreamSocket, allowed, hook)
 	}
 }
 

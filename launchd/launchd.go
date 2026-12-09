@@ -27,6 +27,7 @@ type Options struct {
 	UserName          string // launchd service account for non-root mode
 	SocketGroup       string // primary group for non-root mode
 	LogFile           string // opened by the relay after privilege setup
+	SignHook          string // shell script run by the relay after privilege setup
 }
 
 // Label returns the unique launchd job label.
@@ -73,6 +74,10 @@ func GeneratePlist(opts Options) string {
 	}
 	if opts.LogFile != "" {
 		fmt.Fprintf(&args, "\n\t\t<string>--log-file</string>\n\t\t<string>%s</string>", xmlEscape(opts.LogFile))
+	}
+
+	if opts.SignHook != "" {
+		fmt.Fprintf(&args, "\n\t\t<string>--sign-hook</string>\n\t\t<string>%s</string>", xmlEscape(opts.SignHook))
 	}
 
 	var credentials string

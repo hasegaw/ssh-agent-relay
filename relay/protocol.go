@@ -43,8 +43,13 @@ func minInt(a, b int) int {
 // RelayWithFilter connects a client to the upstream SSH agent and filters keys
 // based on the allowed keys configuration.
 func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedKeys) {
+	relayFiltered(clientConn, upstreamAddr, allowed, nil)
+}
+
+func relayFiltered(clientConn net.Conn, upstreamAddr string, allowed *AllowedKeys, hook *SignHook) {
 	defer clientConn.Close()
-	logSignRequest := signRequestLog(clientConn)
+	audit := newSignAudit(clientConn, hook)
+	defer audit.hook.close()
 
 	agentConn, err := net.Dial("unix", upstreamAddr)
 	if err != nil {
@@ -132,57 +137,11 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 			}
 
 		case SSH_AGENTC_SIGN_REQUEST:
-			logSignRequest()
-			// Parse the key from the sign request and check if allowed
-			keyBlob, err := extractKeyBlob(msgData)
+			resp, err := forwardFilteredSign(agentConn, msgData, allowed, audit)
 			if err != nil {
-				log.Printf("extract key blob: %v", err)
-				if err := sendFailure(clientConn); err != nil {
-					return
-				}
-				continue
-			}
-
-			pub, err := ssh.ParsePublicKey(keyBlob)
-			if err != nil {
-				log.Printf("parse public key: %v", err)
-				if err := sendFailure(clientConn); err != nil {
-					return
-				}
-				continue
-			}
-
-			fp := ssh.FingerprintSHA256(pub)
-			if !allowed.IsAllowed(pub) {
-				if debugFilter {
-					log.Printf("filter sign DENIED: %s", fp)
-				}
-				if err := sendFailure(clientConn); err != nil {
-					return
-				}
-				continue
-			}
-
-			if debugFilter {
-				log.Printf("filter sign ALLOWED: %s", fp)
-			}
-
-			// Forward to upstream
-			if err := writeMessage(agentConn, msgData); err != nil {
 				log.Printf("forward sign request: %v", err)
 				return
 			}
-
-			resp, err := readMessage(agentConn)
-			if err != nil {
-				log.Printf("read sign response: %v", err)
-				return
-			}
-
-			if debugFilter {
-				log.Printf("filter A->C: sign response type=%d len=%d", resp[0], len(resp))
-			}
-
 			if err := writeMessage(clientConn, resp); err != nil {
 				log.Printf("write sign response: %v", err)
 				return
@@ -211,6 +170,40 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 			}
 		}
 	}
+}
+
+func forwardFilteredSign(agentConn net.Conn, message []byte, allowed *AllowedKeys, audit *signAudit) ([]byte, error) {
+	key, err := parseSigningKey(message)
+	event := audit.request(key)
+	if err != nil {
+		log.Printf("parse signing key: %v", err)
+		audit.hook.notify(event, "failure", "invalid_key")
+		return []byte{SSH_AGENT_FAILURE}, nil
+	}
+	if !allowed.IsAllowed(key) {
+		if debugFilter {
+			log.Printf("filter sign DENIED: %s", ssh.FingerprintSHA256(key))
+		}
+		audit.hook.notify(event, "denied", "key_not_allowed")
+		return []byte{SSH_AGENT_FAILURE}, nil
+	}
+	if debugFilter {
+		log.Printf("filter sign ALLOWED: %s", ssh.FingerprintSHA256(key))
+	}
+	if err := writeMessage(agentConn, message); err != nil {
+		audit.hook.notify(event, "unknown", "upstream_write_failed")
+		return nil, err
+	}
+	wait := audit.hook.watch(event)
+	response, err := readMessage(agentConn)
+	wait.finish()
+	if err != nil {
+		audit.hook.notify(event, "unknown", "upstream_read_failed")
+		return nil, err
+	}
+	result, reason := signResponseStatus(response[0])
+	audit.hook.notify(event, result, reason)
+	return response, nil
 }
 
 func isSessionBind(message []byte) bool {
@@ -349,7 +342,7 @@ func extractKeyBlob(msgData []byte) ([]byte, error) {
 	}
 	// msgType(1) + blobLen(4) + blob
 	blobLen := binary.BigEndian.Uint32(msgData[1:5])
-	if len(msgData) < 5+int(blobLen) {
+	if uint64(blobLen) > uint64(len(msgData)-5) {
 		return nil, fmt.Errorf("sign request truncated")
 	}
 	return msgData[5 : 5+int(blobLen)], nil

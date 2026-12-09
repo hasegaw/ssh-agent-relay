@@ -417,12 +417,14 @@ func TestGeneratePlistWithServiceAccount(t *testing.T) {
 		Listen:      "/Users/ssh-agent-hasegaw/relay/agent.sock",
 		BinaryPath:  "/usr/local/bin/ssh-agent-relay",
 		LogFile:     "/Users/ssh-agent-hasegaw/logs/relay.log",
+		SignHook:    "/Users/ssh-agent-hasegaw/hooks/sign & notify.sh",
 	}
 	plist := GeneratePlist(opts)
 	for _, want := range []string{
 		"<key>UserName</key>\n\t<string>ssh-agent-hasegaw</string>",
 		"<key>GroupName</key>\n\t<string>ssh-agent-clients</string>",
 		"<string>--socket-group</string>\n\t\t<string>ssh-agent-clients</string>",
+		"<string>--sign-hook</string>\n\t\t<string>/Users/ssh-agent-hasegaw/hooks/sign &amp; notify.sh</string>",
 		"<key>KeepAlive</key>\n\t<true/>",
 	} {
 		if !strings.Contains(plist, want) {

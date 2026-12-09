@@ -160,6 +160,30 @@ In both relay modes, each signing request records the socket peer PID and its an
 
 The ancestry describes the process that connected to the socket. It is diagnostic information because a process can pass a connected descriptor to another process or change its name. Platforms without an inspection adapter report that the process information is unavailable.
 
+### Signing notification hook
+
+Use `--sign-hook /absolute/path/to/notify.sh` in either relay mode, including with `--install`. The relay runs the script with `/bin/sh` as the non-root agent owner, from that owner's home directory. The script gets `HOME`, a system `PATH`, and the event variables below.
+
+The same script receives two event types when configured:
+
+- `pending` is a notification for one signing request that is still awaiting an agent reply one second after it was forwarded. The relay skips a queued notification if the request finishes before the script starts.
+- `completed` includes attempts grouped by socket peer process and UID. The batch becomes eligible two seconds after the relay's last upstream connection for that process closes. An open connection holds the batch. If the relay cannot identify the peer process, it groups attempts by socket connection.
+
+Notifications run independently of signing. Pending and completed invocations can overlap. A script has five seconds to finish, and a full notification queue drops notifications rather than blocking the relay.
+
+| Variable | Value |
+|----------|-------|
+| `SSH_AGENT_RELAY_SIGN_EVENT` | `pending` for an outstanding signature or `completed` for a batch of results |
+| `SSH_AGENT_RELAY_SIGN_EVENTS` | JSON array of attempts with UTC `requested_at` and `completed_at`, SHA-256 `fingerprint`, `key_type`, `result`, and `reason` |
+| `SSH_AGENT_RELAY_SIGN_PEER_USER`, `SSH_AGENT_RELAY_SIGN_PEER_UID`, `SSH_AGENT_RELAY_SIGN_PEER_PID` | Socket peer's account name, effective UID, and PID where available |
+| `SSH_AGENT_RELAY_SIGN_ANCESTRY`, `SSH_AGENT_RELAY_SIGN_PEER_ERROR` | Initial peer ancestry as JSON and any lookup error |
+| `SSH_AGENT_RELAY_SIGN_REQUESTED_AT`, `SSH_AGENT_RELAY_SIGN_COMPLETED_AT` | Earliest request and latest outcome among the recorded attempts. Completion time is empty for `pending`. |
+| `SSH_AGENT_RELAY_SIGN_FINGERPRINT`, `SSH_AGENT_RELAY_SIGN_KEY_TYPE` | Values common to all recorded attempts, empty when they differ or the batch is incomplete |
+| `SSH_AGENT_RELAY_SIGN_RESULT`, `SSH_AGENT_RELAY_SIGN_REASON` | Shared result and reason. A batch with different outcomes has result `mixed`. An empty reason is normal for success. |
+| `SSH_AGENT_RELAY_SIGN_OMITTED` | Attempts beyond the 32-event batch limit. If nonzero, the batch result is `incomplete`. |
+
+An individual result of `success` means the agent returned a signature. `denied` means the relay's key filter blocked it. `failure` covers an agent rejection or invalid request, and `unknown` means the relay could not observe the result. A signing result does not indicate whether a remote SSH server accepted the key, and the hook receives no destination hostname, IP address, or signing payload.
+
 ## Security
 
 - The real listen socket lives in an owner-controlled directory. Client home directories can contain a symlink to it.
