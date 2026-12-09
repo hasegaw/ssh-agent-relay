@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hasegaw/ssh-agent-relay/config"
 	"github.com/hasegaw/ssh-agent-relay/launchd"
@@ -28,6 +29,7 @@ type cliArgs struct {
 	listenSocket      string // -l flag or SSH_PROXY_LISTEN env
 	socketGroup       string // --socket-group enables non-root mode
 	signHook          string // --sign-hook is invoked as the agent owner
+	signHookTimeout   time.Duration
 	logFile           string // --log-file is opened after privilege setup
 	allowPubkeys      string // -a flag or SSH_PROXY_ALLOW_KEYS env
 	allowFingerprints string // -f flag or SSH_PROXY_ALLOW_FINGERPRINTS env
@@ -86,6 +88,16 @@ func parseArgs(args []string) (cliArgs, error) {
 			}
 			i++
 			result.signHook = args[i]
+		case "--sign-hook-timeout":
+			if i+1 >= len(args) {
+				return result, fmt.Errorf("%s requires a duration", args[i])
+			}
+			i++
+			timeout, err := time.ParseDuration(args[i])
+			if err != nil || timeout <= 0 {
+				return result, fmt.Errorf("%s requires a positive duration such as 15s", args[i-1])
+			}
+			result.signHookTimeout = timeout
 		case "--log-file":
 			if i+1 >= len(args) || args[i+1] == "" {
 				return result, fmt.Errorf("%s requires a path", args[i])
@@ -137,6 +149,7 @@ Flags:
   --socket-group           run as the non-root owner and share the socket with this group
   --log-file               append logs to this absolute path as the agent owner
   --sign-hook              notify this absolute shell script path of signing waits and results
+  --sign-hook-timeout      maximum time allowed for a hook invocation (default 5s)
   -a, --allow-pubkeys      space-separated public key files (env: SSH_PROXY_ALLOW_KEYS)
   -f, --allow-fingerprints space-separated fingerprints (env: SSH_PROXY_ALLOW_FINGERPRINTS)
   --install                register with launchd
@@ -238,6 +251,9 @@ func loadRelayConfig(args cliArgs) (*config.Config, *user.Group, error) {
 	if args.signHook != "" && !filepath.IsAbs(args.signHook) {
 		return nil, nil, fmt.Errorf("--sign-hook requires an absolute script path")
 	}
+	if args.signHookTimeout != 0 && args.signHook == "" {
+		return nil, nil, fmt.Errorf("--sign-hook-timeout requires --sign-hook")
+	}
 	cfg, err := config.Load(args.client, args.owner, args.upstreamSocket, args.listenSocket)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load config: %w", err)
@@ -292,6 +308,7 @@ func cmdInstall(args cliArgs) error {
 		BinaryPath:        binPath,
 		LogFile:           logFile,
 		SignHook:          args.signHook,
+		SignHookTimeout:   args.signHookTimeout,
 	}
 	if group != nil {
 		owner, err := user.LookupId(strconv.Itoa(cfg.OwnerID))
@@ -414,7 +431,7 @@ func run(args cliArgs) error {
 	}
 	var hook *relay.SignHook
 	if args.signHook != "" {
-		runningHook, stop, err := relay.StartSignHook(args.signHook, cfg.OwnerHome)
+		runningHook, stop, err := relay.StartSignHookWithTimeout(args.signHook, cfg.OwnerHome, args.signHookTimeout)
 		if err != nil {
 			return err
 		}

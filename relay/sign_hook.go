@@ -79,6 +79,17 @@ type pendingSign struct {
 // StartSignHook starts bounded notification workers as the current user.
 // The returned stop function cancels any running invocation.
 func StartSignHook(path, home string) (*SignHook, func(), error) {
+	return StartSignHookWithTimeout(path, home, 0)
+}
+
+// StartSignHookWithTimeout uses the default timeout when timeout is zero.
+func StartSignHookWithTimeout(path, home string, timeout time.Duration) (*SignHook, func(), error) {
+	if timeout < 0 {
+		return nil, nil, fmt.Errorf("sign hook timeout must be positive")
+	}
+	if timeout == 0 {
+		timeout = hookTimeout
+	}
 	if os.Geteuid() == 0 || os.Getuid() == 0 {
 		return nil, nil, fmt.Errorf("sign hook requires running as the non-root agent owner")
 	}
@@ -100,7 +111,7 @@ func StartSignHook(path, home string) (*SignHook, func(), error) {
 			select {
 			case request := <-pendingQueue:
 				if hook.isPending(request) {
-					runSignHook(ctx, path, home, request.batch)
+					runSignHook(ctx, path, home, request.batch, timeout)
 				}
 			case <-ctx.Done():
 				return
@@ -130,7 +141,7 @@ func StartSignHook(path, home string) (*SignHook, func(), error) {
 		for ctx.Err() == nil {
 			select {
 			case batch := <-queue:
-				runSignHook(ctx, path, home, batch)
+				runSignHook(ctx, path, home, batch, timeout)
 			case <-ctx.Done():
 				return
 			}
@@ -303,12 +314,12 @@ func (h *SignHook) takeReady(now time.Time) []*signBatch {
 	return ready
 }
 
-func runSignHook(parent context.Context, path, home string, batch *signBatch) {
+func runSignHook(parent context.Context, path, home string, batch *signBatch, timeout time.Duration) {
 	if os.Geteuid() == 0 || os.Getuid() == 0 {
 		log.Printf("sign hook refused while running as root")
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, hookTimeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	// Pass the script as input to a trusted shell so the configured path
 	// cannot itself be executed as a set-ID binary.

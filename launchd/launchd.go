@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -28,6 +29,7 @@ type Options struct {
 	SocketGroup       string // primary group for non-root mode
 	LogFile           string // opened by the relay after privilege setup
 	SignHook          string // shell script run by the relay after privilege setup
+	SignHookTimeout   time.Duration
 }
 
 // Label returns the unique launchd job label.
@@ -78,6 +80,9 @@ func GeneratePlist(opts Options) string {
 
 	if opts.SignHook != "" {
 		fmt.Fprintf(&args, "\n\t\t<string>--sign-hook</string>\n\t\t<string>%s</string>", xmlEscape(opts.SignHook))
+		if opts.SignHookTimeout != 0 {
+			fmt.Fprintf(&args, "\n\t\t<string>--sign-hook-timeout</string>\n\t\t<string>%s</string>", opts.SignHookTimeout)
+		}
 	}
 
 	var credentials string

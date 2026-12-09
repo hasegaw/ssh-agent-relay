@@ -50,7 +50,7 @@ cd ssh-agent-relay
 make build
 ```
 
-Requires Go 1.26+.
+Requires Go 1.26.3 or later.
 
 ## Usage
 
@@ -62,6 +62,8 @@ Requires Go 1.26+.
 | `-l <socket>` | Absolute path to the real listen socket (required, or `SSH_PROXY_LISTEN`) |
 | `--socket-group <group>` | Run as the non-root agent owner and share the socket with this group |
 | `--log-file <path>` | Append logs to a private file opened by the agent owner |
+| `--sign-hook <path>` | Run an absolute shell script path for pending and completed signing events |
+| `--sign-hook-timeout <duration>` | Limit each script invocation (default: `5s`). Requires `--sign-hook`. |
 | `-a <files>` | Space-separated paths to `.pub` files for key filtering (`SSH_PROXY_ALLOW_KEYS`) |
 | `-f <fps>` | Space-separated SHA256 fingerprints for key filtering (`SSH_PROXY_ALLOW_FINGERPRINTS`) |
 | `-h, --help` | Show usage help |
@@ -156,7 +158,7 @@ Without any filter, the relay operates in transparent byte-relay mode.
 
 ## Signing request logs
 
-In both relay modes, each signing request records the socket peer PID and its ancestor chain at connection time. On macOS, each process entry includes the PID, parent PID, effective UID, and short process name. These entries omit command arguments, environment variables, and signing payloads. A failed lookup leaves any available process information in the log and does not affect relay behavior.
+In both relay modes, each signing request records the socket peer and its ancestor chain as captured at connection time. On macOS, the relay logs the peer's PID, effective UID, and account name when available. Each process entry includes the PID, parent PID, effective UID, and short process name. These entries omit command arguments, environment variables, and signing payloads. A failed lookup leaves any available process information in the log and does not affect relay behavior.
 
 The ancestry describes the process that connected to the socket. It is diagnostic information because a process can pass a connected descriptor to another process or change its name. Platforms without an inspection adapter report that the process information is unavailable.
 
@@ -169,17 +171,17 @@ The same script receives two event types when configured:
 - `pending` is a notification for one signing request that is still awaiting an agent reply one second after it was forwarded. The relay skips a queued notification if the request finishes before the script starts.
 - `completed` includes attempts grouped by socket peer process and UID. The batch becomes eligible two seconds after the relay's last upstream connection for that process closes. An open connection holds the batch. If the relay cannot identify the peer process, it groups attempts by socket connection.
 
-Notifications run independently of signing. Pending and completed invocations can overlap. A script has five seconds to finish, and a full notification queue drops notifications rather than blocking the relay.
+Notifications run independently of signing. Pending and completed invocations can overlap. A script has five seconds to finish by default. Use `--sign-hook-timeout 15s` to allow longer invocations. A full notification queue drops notifications rather than blocking the relay.
 
 | Variable | Value |
 |----------|-------|
 | `SSH_AGENT_RELAY_SIGN_EVENT` | `pending` for an outstanding signature or `completed` for a batch of results |
-| `SSH_AGENT_RELAY_SIGN_EVENTS` | JSON array of attempts with UTC `requested_at` and `completed_at`, SHA-256 `fingerprint`, `key_type`, `result`, and `reason` |
+| `SSH_AGENT_RELAY_SIGN_EVENTS` | JSON array of attempts with UTC `requested_at`, optional UTC `completed_at`, SHA-256 `fingerprint`, `key_type`, `result`, and `reason`. Pending attempts omit `completed_at`. |
 | `SSH_AGENT_RELAY_SIGN_PEER_USER`, `SSH_AGENT_RELAY_SIGN_PEER_UID`, `SSH_AGENT_RELAY_SIGN_PEER_PID` | Socket peer's account name, effective UID, and PID where available |
 | `SSH_AGENT_RELAY_SIGN_ANCESTRY`, `SSH_AGENT_RELAY_SIGN_PEER_ERROR` | Initial peer ancestry as JSON and any lookup error |
 | `SSH_AGENT_RELAY_SIGN_REQUESTED_AT`, `SSH_AGENT_RELAY_SIGN_COMPLETED_AT` | Earliest request and latest outcome among the recorded attempts. Completion time is empty for `pending`. |
 | `SSH_AGENT_RELAY_SIGN_FINGERPRINT`, `SSH_AGENT_RELAY_SIGN_KEY_TYPE` | Values common to all recorded attempts, empty when they differ or the batch is incomplete |
-| `SSH_AGENT_RELAY_SIGN_RESULT`, `SSH_AGENT_RELAY_SIGN_REASON` | Shared result and reason. A batch with different outcomes has result `mixed`. An empty reason is normal for success. |
+| `SSH_AGENT_RELAY_SIGN_RESULT`, `SSH_AGENT_RELAY_SIGN_REASON` | Shared result and reason. A pending request has result `pending` and reason `awaiting_agent_response`. A completed batch with different outcomes has result `mixed`. An empty reason is normal for success. |
 | `SSH_AGENT_RELAY_SIGN_OMITTED` | Attempts beyond the 32-event batch limit. If nonzero, the batch result is `incomplete`. |
 
 An individual result of `success` means the agent returned a signature. `denied` means the relay's key filter blocked it. `failure` covers an agent rejection or invalid request, and `unknown` means the relay could not observe the result. A signing result does not indicate whether a remote SSH server accepted the key, and the hook receives no destination hostname, IP address, or signing payload.
@@ -197,11 +199,14 @@ main.go              # Entry point, CLI parsing, subcommands
 config/
   loader.go          # Configuration loading (env, user resolution, socket auto-detect)
   loader_test.go     # Tests for VerifySocketPath
+internal/peerprocess/  # Socket peer credentials and process ancestry
 relay/
   relay.go           # Bidirectional byte relay
   protocol.go        # SSH agent protocol parsing, identity filtering, sign request filtering
   filter.go          # AllowedKeys management (pubkeys, fingerprints)
   socket.go          # Socket creation, validation, security checks
+  sign_audit.go      # Signing request logs and request/response tracking
+  sign_hook.go       # Pending and completed signing event delivery to scripts
   testdata/          # Test key files (ed25519, RSA, ECDSA)
 launchd/
   launchd.go         # launchd plist generation and management
@@ -215,7 +220,9 @@ launchd/
 | `make test` | Run tests |
 | `make lint` | Run linter |
 | `make clean` | Remove build artifacts |
-| `make run` | Build and run |
+| `make run` | Build and run without command-line flags. Set `SSH_PROXY_CLIENT` and `SSH_PROXY_LISTEN` beforehand. |
+
+Run the binary directly to pass flags such as `--socket-group` or `--sign-hook`.
 
 ## License
 
