@@ -152,6 +152,7 @@ When `-a` or `-f` flags are provided, the relay inspects SSH agent protocol mess
 
 1. **Filters `SSH_AGENTC_REQUEST_IDENTITIES` responses** — only allowed keys are returned to the client
 2. **Blocks `SSH_AGENTC_SIGN_REQUEST` for denied keys** — returns `SSH_AGENT_FAILURE`
+3. **Rejects agent management requests** — adding, removing, locking, unlocking, and unknown requests are blocked. The OpenSSH `session-bind@openssh.com` extension is passed through for destination-constrained keys.
 
 Without any filter, the relay operates in transparent byte-relay mode.
 

@@ -1,12 +1,17 @@
 package relay
 
 import (
+	"crypto/ed25519"
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 // TestProtocolConstants verifies that our constants match OpenSSH's authfd.h
@@ -21,7 +26,7 @@ func TestProtocolConstants(t *testing.T) {
 		{"SSH2_AGENT_IDENTITIES_ANSWER", SSH_AGENT_IDENTITIES_ANSWER, 12},
 		{"SSH2_AGENTC_SIGN_REQUEST", SSH_AGENTC_SIGN_REQUEST, 13},
 		{"SSH2_AGENT_SIGN_RESPONSE", SSH_AGENT_SIGN_RESPONSE, 14},
-		{"SSH_AGENT_FAILURE", SSH_AGENT_FAILURE, 30},
+		{"SSH_AGENT_FAILURE", SSH_AGENT_FAILURE, 5},
 		{"SSH_AGENT_SUCCESS", SSH_AGENT_SUCCESS, 6},
 	}
 
@@ -397,4 +402,82 @@ func TestProbeAgent(t *testing.T) {
 			t.Fatal("expected error for empty response")
 		}
 	})
+}
+
+func TestFilteredRelayRejectsAgentChanges(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sar-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	upstream := filepath.Join(dir, "agent.sock")
+	listener, err := net.Listen("unix", upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	keyring := agent.NewKeyring()
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keyring.Add(agent.AddedKey{PrivateKey: private}); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			defer conn.Close()
+			agent.ServeAgent(keyring, conn)
+		}
+	}()
+
+	allowed := NewAllowedKeys()
+	allowed.LoadFingerprints(ssh.FingerprintSHA256(pub))
+	clientConn, relayConn := net.Pipe()
+	defer clientConn.Close()
+	clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+	go RelayWithFilter(relayConn, upstream, allowed)
+
+	client := agent.NewClient(clientConn)
+	for _, check := range []struct {
+		name string
+		run  func() error
+	}{
+		{"add", func() error { return client.Add(agent.AddedKey{PrivateKey: private}) }},
+		{"remove", func() error { return client.Remove(pub) }},
+		{"remove all", client.RemoveAll},
+		{"lock", func() error { return client.Lock([]byte("passphrase")) }},
+		{"unlock", func() error { return client.Unlock([]byte("passphrase")) }},
+		{"unknown extension", func() error {
+			_, err := client.Extension("unrecognized@example.com", nil)
+			return err
+		}},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			if err := check.run(); err == nil {
+				t.Fatal("expected relay to reject the request")
+			}
+		})
+	}
+
+	keys, err := client.List()
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("list after denied requests: %v, %v", keys, err)
+	}
+	data := []byte("relay signing test")
+	sig, err := client.Sign(pub, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Verify(data, sig); err != nil {
+		t.Fatal(err)
+	}
 }

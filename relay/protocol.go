@@ -19,8 +19,10 @@ const (
 	SSH_AGENT_IDENTITIES_ANSWER   = 12 // SSH2_AGENT_IDENTITIES_ANSWER
 	SSH_AGENTC_SIGN_REQUEST       = 13 // SSH2_AGENTC_SIGN_REQUEST
 	SSH_AGENT_SIGN_RESPONSE       = 14 // SSH2_AGENT_SIGN_RESPONSE
-	SSH_AGENT_FAILURE             = 30 // SSH2_AGENT_FAILURE (SSH1 was 5)
-	SSH_AGENT_SUCCESS             = 6  // SSH_AGENT_SUCCESS
+	SSH_AGENT_FAILURE             = 5
+	SSH_AGENT_SUCCESS             = 6 // SSH_AGENT_SUCCESS
+	sshAgentExtension             = 27
+	maxAgentMessage               = 256 << 10 // OpenSSH agent message limit
 )
 
 // RSA signature algorithm flags (from authfd.h)
@@ -48,17 +50,16 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 		log.Printf("connect to upstream agent: %v", err)
 		return
 	}
+	defer agentConn.Close()
 
 	// Verify socket path after connection to prevent TOCTOU attacks
 	if err := verifySocketPath(upstreamAddr); err != nil {
-		agentConn.Close()
 		log.Printf("upstream socket verification failed: %v", err)
 		return
 	}
 
 	// Probe agent to confirm it's a real SSH agent
 	if err := probeAgent(agentConn); err != nil {
-		agentConn.Close()
 		log.Printf("upstream agent probe failed: %v", err)
 		return
 	}
@@ -67,26 +68,25 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 	defer log.Printf("filter relay closed")
 
 	for {
-		// Read message length from client
-		var msgLen uint32
-		if err := binary.Read(clientConn, binary.BigEndian, &msgLen); err != nil {
+		msgData, err := readMessage(clientConn)
+		if err != nil {
 			if err != io.EOF {
-				log.Printf("read message length: %v", err)
+				log.Printf("read client message: %v", err)
 			}
-			return
-		}
-
-		// Read message content
-		msgData := make([]byte, msgLen)
-		if _, err := io.ReadFull(clientConn, msgData); err != nil {
-			log.Printf("read message data: %v", err)
 			return
 		}
 
 		msgType := msgData[0]
 
 		if debugFilter {
-			log.Printf("filter C->A: type=%d len=%d", msgType, msgLen)
+			log.Printf("filter C->A: type=%d len=%d", msgType, len(msgData))
+		}
+
+		if msgType != SSH_AGENTC_REQUEST_IDENTITIES && msgType != SSH_AGENTC_SIGN_REQUEST && !isSessionBind(msgData) {
+			if err := sendFailure(clientConn); err != nil {
+				return
+			}
+			continue
 		}
 
 		switch msgType {
@@ -135,14 +135,18 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 			keyBlob, err := extractKeyBlob(msgData)
 			if err != nil {
 				log.Printf("extract key blob: %v", err)
-				sendFailure(clientConn)
+				if err := sendFailure(clientConn); err != nil {
+					return
+				}
 				continue
 			}
 
 			pub, err := ssh.ParsePublicKey(keyBlob)
 			if err != nil {
 				log.Printf("parse public key: %v", err)
-				sendFailure(clientConn)
+				if err := sendFailure(clientConn); err != nil {
+					return
+				}
 				continue
 			}
 
@@ -151,7 +155,9 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 				if debugFilter {
 					log.Printf("filter sign DENIED: %s", fp)
 				}
-				sendFailure(clientConn)
+				if err := sendFailure(clientConn); err != nil {
+					return
+				}
 				continue
 			}
 
@@ -180,11 +186,8 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 				return
 			}
 
-		default:
-			if debugFilter {
-				log.Printf("filter forwarding unknown message type=%d", msgType)
-			}
-			// Forward other messages as-is
+		case sshAgentExtension:
+			// Preserve OpenSSH's per-connection binding for destination-constrained keys.
 			if err := writeMessage(agentConn, msgData); err != nil {
 				log.Printf("forward message: %v", err)
 				return
@@ -208,6 +211,14 @@ func RelayWithFilter(clientConn net.Conn, upstreamAddr string, allowed *AllowedK
 	}
 }
 
+func isSessionBind(message []byte) bool {
+	const name = "session-bind@openssh.com"
+	return len(message) >= 5+len(name) &&
+		message[0] == sshAgentExtension &&
+		binary.BigEndian.Uint32(message[1:5]) == uint32(len(name)) &&
+		string(message[5:5+len(name)]) == name
+}
+
 // writeMessage writes a message with length prefix to the connection.
 func writeMessage(conn net.Conn, data []byte) error {
 	var buf bytes.Buffer
@@ -222,6 +233,9 @@ func readMessage(conn net.Conn) ([]byte, error) {
 	var msgLen uint32
 	if err := binary.Read(conn, binary.BigEndian, &msgLen); err != nil {
 		return nil, err
+	}
+	if msgLen == 0 || msgLen > maxAgentMessage {
+		return nil, fmt.Errorf("invalid agent message length: %d", msgLen)
 	}
 
 	msgData := make([]byte, msgLen)
@@ -340,9 +354,8 @@ func extractKeyBlob(msgData []byte) ([]byte, error) {
 }
 
 // sendFailure sends an SSH_AGENT_FAILURE response to the client.
-func sendFailure(conn net.Conn) {
-	resp := []byte{SSH_AGENT_FAILURE}
-	writeMessage(conn, resp)
+func sendFailure(conn net.Conn) error {
+	return writeMessage(conn, []byte{SSH_AGENT_FAILURE})
 }
 
 // probeAgent sends a request-identities message and verifies the response type.
@@ -413,29 +426,29 @@ func (f *FilteringAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, e
 	return f.upstream.Sign(key, data)
 }
 
-// Add forwards to upstream (no filtering).
-func (f *FilteringAgent) Add(key agent.AddedKey) error {
-	return f.upstream.Add(key)
+// Add refuses to modify the upstream agent.
+func (f *FilteringAgent) Add(agent.AddedKey) error {
+	return fmt.Errorf("add denied by filter")
 }
 
-// Remove forwards to upstream (no filtering).
-func (f *FilteringAgent) Remove(key ssh.PublicKey) error {
-	return f.upstream.Remove(key)
+// Remove refuses to modify the upstream agent.
+func (f *FilteringAgent) Remove(ssh.PublicKey) error {
+	return fmt.Errorf("remove denied by filter")
 }
 
-// RemoveAll forwards to upstream (no filtering).
+// RemoveAll refuses to modify the upstream agent.
 func (f *FilteringAgent) RemoveAll() error {
-	return f.upstream.RemoveAll()
+	return fmt.Errorf("remove all denied by filter")
 }
 
-// Lock forwards to upstream (no filtering).
-func (f *FilteringAgent) Lock(passphrase []byte) error {
-	return f.upstream.Lock(passphrase)
+// Lock refuses to modify the upstream agent.
+func (f *FilteringAgent) Lock([]byte) error {
+	return fmt.Errorf("lock denied by filter")
 }
 
-// Unlock forwards to upstream (no filtering).
-func (f *FilteringAgent) Unlock(passphrase []byte) error {
-	return f.upstream.Unlock(passphrase)
+// Unlock refuses to modify the upstream agent.
+func (f *FilteringAgent) Unlock([]byte) error {
+	return fmt.Errorf("unlock denied by filter")
 }
 
 // Signers returns signers for only the allowed keys.
